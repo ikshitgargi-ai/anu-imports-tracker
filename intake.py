@@ -74,24 +74,32 @@ PRODUCTS = {
 }
 
 GOALS_BUSINESS = {
-    'grow_drink_sales': 'Grow drink sales',
-    'signature_cocktails': 'Build a signature cocktail list',
-    'new_guests': 'Bring in new guests',
+    'grow_drink_sales': 'Grow bar revenue with better serves',
+    'table_value': 'Higher value per table from premium serves and pairings',
     'pour_cost': 'Better pour cost and margin',
+    'new_guests': 'Bring in new guests',
     'quiet_nights': 'Fill quieter nights',
+    'signature_cocktails': 'Build a signature cocktail list',
+    'seasonal_features': 'A feature list that changes with the seasons',
+    'menu_pairings': 'Pairings that suit our menu',
     'events': 'Events and private parties',
     'stand_out': 'Stand out with spirits guests have not tried',
-    'menu_pairings': 'Pairings that suit our menu',
-    'team_training': 'A sharper, better trained team',
+    'memorable_experiences': 'Guest experiences people remember',
+    'team_training': 'A team that knows every bottle',
 }
 GOALS_PARTNER = {
+    'cocktail_menus': 'Cocktail menus',
+    'feature_menus': 'Feature menus',
+    'tasting_menus': 'Tasting menus and flights',
+    'event_partnerships': 'Events and event partnerships',
+    'guest_experiences': 'Guest experiences',
+    'margin': 'Profit per serve',
     'staff_sessions': 'Staff product sessions',
-    'serves': 'Serves and cocktail ideas',
+    'serves': 'Serve specs for every bottle',
     'social': 'Social media support',
     'print': 'Print support',
-    'margin': 'Pour cost and margin worked through with you',
-    'lcbo_ordering': 'Simple LCBO ordering',
     'responsible': 'Responsible service education',
+    'lcbo_ordering': 'Simple LCBO ordering',
 }
 
 # The exact consent wording recorded with every entry. partner.html shows

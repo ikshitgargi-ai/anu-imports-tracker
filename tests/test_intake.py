@@ -678,3 +678,84 @@ class TestBrevoEmail:
         assert intake._brevo_sender() == {'name': 'Anu Spirits', 'email': 'sales@anuspirits.com'}
         monkeypatch.setenv('INTAKE_EMAIL_FROM', 'sales@anuspirits.com')
         assert intake._brevo_sender() == {'name': 'Anu Spirits', 'email': 'sales@anuspirits.com'}
+
+
+class TestProgramGoals:
+    """Somewhere New, the Anu partner program (21 Dec 2026): twelve goals for
+    the business and twelve for us as their partner, the same keys and labels
+    as partner.html, and every one reaches sales in the email."""
+
+    NEW_B = ['table_value', 'seasonal_features', 'memorable_experiences']
+    NEW_P = ['cocktail_menus', 'feature_menus', 'tasting_menus', 'event_partnerships', 'guest_experiences']
+    OLD_B = ['grow_drink_sales', 'signature_cocktails', 'new_guests', 'pour_cost', 'quiet_nights',
+             'events', 'stand_out', 'menu_pairings', 'team_training']
+    OLD_P = ['staff_sessions', 'serves', 'social', 'print', 'margin', 'lcbo_ordering', 'responsible']
+
+    def test_both_lists_hold_twelve_goals(self, intake):
+        assert len(intake.GOALS_BUSINESS) == 12 and len(intake.GOALS_PARTNER) == 12
+        assert set(self.NEW_B) <= set(intake.GOALS_BUSINESS)
+        assert set(self.NEW_P) <= set(intake.GOALS_PARTNER)
+        assert intake.GOALS_BUSINESS['table_value'] == 'Higher value per table from premium serves and pairings'
+        assert intake.GOALS_PARTNER['event_partnerships'] == 'Events and event partnerships'
+        assert intake.GOALS_PARTNER['margin'] == 'Profit per serve'
+
+    def test_new_goal_keys_are_accepted_and_stored_in_order(self, client, app_module):
+        import json
+        gb = self.NEW_B + ['grow_drink_sales']
+        gp = self.NEW_P + ['margin', 'staff_sessions']
+        r = _post(client, _unique(goals_business=gb, goals_partner=gp), '10.0.12.1')
+        assert r.status_code == 201, r.get_json()
+        row = _row(app_module, r.get_json()['ref'])
+        assert json.loads(row['goals_business_json']) == gb
+        assert json.loads(row['goals_partner_json']) == gp
+
+    def test_keys_from_the_earlier_form_still_go_through(self, client, intake):
+        """A venue with the old page still open, or a saved draft, sends the
+        earlier keys. Every one of them is still on the list."""
+        assert set(self.OLD_B) <= set(intake.GOALS_BUSINESS)
+        assert set(self.OLD_P) <= set(intake.GOALS_PARTNER)
+        r = _post(client, _unique(goals_business=self.OLD_B, goals_partner=self.OLD_P), '10.0.12.2')
+        assert r.status_code == 201, r.get_json()
+
+    def test_a_goal_not_on_the_list_is_refused(self, client, app_module):
+        before = _count(app_module)
+        r = _post(client, _unique(goals_partner=['cocktail_menus', 'build_your_list']), '10.0.12.3')
+        assert r.status_code == 400 and 'goals_partner' in r.get_json()['errors']
+        r = _post(client, _unique(goals_business=['table_value', 'pour_more']), '10.0.12.4')
+        assert r.status_code == 400 and 'goals_business' in r.get_json()['errors']
+        assert _count(app_module) == before
+
+    def test_email_names_every_goal_under_its_heading(self, intake):
+        from datetime import datetime
+        record, errors = intake.validate(_payload(goals_business=list(intake.GOALS_BUSINESS),
+                                                  goals_partner=list(intake.GOALS_PARTNER)))
+        assert not errors, errors
+        subject, html_body, text_body = intake.build_email(record, 'ANU-TEST05', datetime(2026, 12, 21, 11, 0))
+        biz = text_body.split('THEIR GOALS FOR THE BUSINESS\n')[1].split('\n\n')[0].split('\n')
+        partner = text_body.split('WHAT THEY WANT FROM US AS THEIR BEVERAGE PARTNER\n')[1].split('\n\n')[0].split('\n')
+        assert [x for x in biz if x.startswith('- ')] == [f'- {v}' for v in intake.GOALS_BUSINESS.values()]
+        assert [x for x in partner if x.startswith('- ')] == [f'- {v}' for v in intake.GOALS_PARTNER.values()]
+        for label in ('Grow bar revenue with better serves', 'Higher value per table from premium serves and pairings',
+                      'A feature list that changes with the seasons', 'Guest experiences people remember',
+                      'A team that knows every bottle', 'Cocktail menus', 'Feature menus', 'Tasting menus and flights',
+                      'Events and event partnerships', 'Guest experiences', 'Profit per serve',
+                      'Serve specs for every bottle'):
+            assert label in html_body, label
+        assert html_body.index('Their goals for the business') < html_body.index('Higher value per table')
+        assert html_body.index('What they want from us as their beverage partner') < html_body.index('Cocktail menus')
+
+    def test_no_dashes_or_restricted_words_with_every_goal_picked(self, intake):
+        from datetime import datetime
+        record, _ = intake.validate(_payload(goals_business=list(intake.GOALS_BUSINESS),
+                                             goals_partner=list(intake.GOALS_PARTNER)))
+        subject, html_body, text_body = intake.build_email(record, 'ANU-TEST06', datetime(2026, 12, 21, 11, 5))
+        words = ('delve', 'seamless', 'elevate', 'unlock', 'harness', 'robust', 'tapestry', 'vibrant',
+                 'testament', 'landscape', 'bustling', 'curated', 'not just', 'discount')
+        for body in (subject, html_body, text_body):
+            assert '\u2014' not in body and '\u2013' not in body
+            low = body.lower()
+            for w in words:
+                assert w not in low, w
+        labels = ' '.join(list(intake.GOALS_BUSINESS.values()) + list(intake.GOALS_PARTNER.values())).lower()
+        for w in ('free', 'rebate', 'volume pricing', 'deal', 'discount', 'drink more'):
+            assert not re.search(r'\b' + w + r'\b', labels), w
