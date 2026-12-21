@@ -6,6 +6,7 @@ import os
 import sod_durability
 import sod_asof
 import rep_accounts
+import intake
 import route_engine
 import io
 import csv
@@ -219,7 +220,8 @@ try:
         'http://localhost:3001,'
         'http://localhost:3000'
     ).split(',')
-    CORS(app, resources={r'/api/*': {'origins': _cors_origins},
+    CORS(app, resources={r'/api/public/*': {'origins': intake.PUBLIC_ORIGINS},  # longest pattern wins: the partner form
+                         r'/api/*': {'origins': _cors_origins},
                          r'/healthz': {'origins': _cors_origins}}, supports_credentials=False)
     print(f'[CORS] enabled for: {_cors_origins}')
 except ImportError:
@@ -270,6 +272,8 @@ def _require_api_key():
     if request.path in _PUBLIC_PATHS:
         return
     if request.path.startswith('/static'):
+        return
+    if request.path.startswith('/api/public/'):  # the public partner form (intake.py) carries no key
         return
     if not request.path.startswith('/api'):
         return
@@ -12742,6 +12746,7 @@ _EXPORT_TABLES = [
     ('rep_sessions',               'token'),     # rep sign-ins (PIN sessions) (2026-11-02)
     ('rep_account_meta',           'key'),       # roster migration marker (2026-11-02)
     ('territory_status_history',   'id'),        # territory placement audit (2026-11-02)
+    ('customer_intake',            'ref'),       # venue intake from anuspirits.com/partner, with CASL consent (2026-12-20); restored by ref, append only
     # Optional (large)
     ('sod_inventory',              None),  # 1M+ rows, only included with ?include=all
     ('inventory_history',          None),
@@ -12765,6 +12770,7 @@ _RETENTION_PROTECTED_TABLES = frozenset((
     # A replace-mode restore must never truncate any of these.
     'outreach_suppression', 'outreach_consent', 'outreach_log',
     'commission_credits', 'store_coverage',
+    'customer_intake',  # venue intake entries and their consent record
 ))
 
 
@@ -12870,6 +12876,12 @@ def api_admin_import():
         table_mode = mode
         if mode == 'replace' and tname in _RETENTION_PROTECTED_TABLES:
             table_mode = 'merge' if pk else 'append'
+        if tname == 'customer_intake':
+            # Venue entries are matched on their ref and only ever added: a
+            # restore never overwrites an entry already here, and the id is
+            # left to the database so its sequence stays ahead of the rows.
+            table_mode = 'append'
+            cols = [c for c in cols if c != 'id']
         try:
             if USE_POSTGRES:
                 cur = db.cursor()
@@ -12931,7 +12943,9 @@ def api_admin_import():
         results[tname] = {'inserted': ins, 'updated': upd, 'skipped': skip, 'error': err}
         if table_mode != mode:
             results[tname]['mode'] = table_mode
-            results[tname]['note'] = 'retention guard: protected table is never truncated'
+            results[tname]['note'] = ('entries are matched on ref and only added, never overwritten'
+                                      if tname == 'customer_intake' else
+                                      'retention guard: protected table is never truncated')
 
     return jsonify({
         'status': 'completed',
@@ -17689,6 +17703,9 @@ def _send_backup_email(payload: dict):
         if isinstance(td, dict):
             n = td.get('row_count', 'ERR' if 'error' in td else '?')
             summary_lines.append(f"  • {tname:30s} {n}")
+    _intake_line = intake.backup_summary(payload.get('tables', {}).get('customer_intake'))
+    if _intake_line:
+        summary_lines += ['', _intake_line]
     summary_lines += ['', 'To restore on a new host:',
                       '  1. Stand up the app on a new host pointed at a fresh Postgres DB',
                       '  2. Download this attachment',
@@ -30035,6 +30052,43 @@ def start_sales_scheduler():
 
 
 start_sales_scheduler()
+
+
+# Venue intake (anuspirits.com/partner): POST /api/public/intake, GET /api/intake. See intake.py.
+def _intake_reader_ok():
+    """Venue entries hold contact details, so reading them takes the admin
+    token or the owner passcode; a rep session (a short PIN) is not enough."""
+    expected_admin = (os.environ.get('ADMIN_TOKEN') or '').strip()
+    got_admin = (request.headers.get('X-Admin-Token') or '').strip()
+    if expected_admin and got_admin and len(got_admin) == len(expected_admin) and _hmac.compare_digest(got_admin, expected_admin):
+        return True
+    expected = (os.environ.get('OWNER_PASSCODE') or '').strip()
+    given = (request.headers.get('X-Owner-Passcode') or '').strip()
+    return bool(expected and given and len(given) == len(expected) and _hmac.compare_digest(given, expected))
+
+
+intake.register(app, get_conn=_sod_get_conn, use_postgres=USE_POSTGRES, manager_ok=_manager_ok,
+                reader_ok=_intake_reader_ok, client_ip=_client_ip, norm_name=_horeca_norm_name)
+if _sales_scheduler is not None:
+    try:
+        from apscheduler.triggers.interval import IntervalTrigger as _IntakeInterval
+        # Sends again any intake email that did not go out (failed, lost to a
+        # restart, or waiting for an email key). Held entries never send.
+        _sales_scheduler.add_job(intake.retry_unsent_emails, _IntakeInterval(minutes=15),
+                                 id='intake_email_retry', replace_existing=True,
+                                 max_instances=1, coalesce=True, misfire_grace_time=600)
+        print('[INTAKE] email retry every 15 minutes')
+        # Keeps the Brevo key in use (a key with no fixed expiry still lapses
+        # after 90 days without a call): two minutes after start, so the log
+        # shows the key works after a deploy, then weekly. Status only.
+        from datetime import datetime as _intake_dt, timedelta as _intake_td, timezone as _intake_tz
+        _sales_scheduler.add_job(intake.brevo_keepalive, _IntakeInterval(days=7),
+                                 id='intake_brevo_keepalive', replace_existing=True,
+                                 max_instances=1, coalesce=True, misfire_grace_time=3600,
+                                 next_run_time=_intake_dt.now(_intake_tz.utc) + _intake_td(minutes=2))
+        print('[INTAKE] Brevo key check two minutes after start, then weekly')
+    except Exception as _e:
+        print(f'[INTAKE] email retry job not added: {_e}')
 
 
 if __name__ == '__main__':
