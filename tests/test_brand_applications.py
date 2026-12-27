@@ -182,7 +182,9 @@ def _store(client, **over):
 
 
 class TestSubmit:
-    def test_a_full_application_is_stored_as_typed_and_answers_with_a_reference(self, client, app_module, brand):
+    def test_a_full_application_is_stored_as_typed_and_answers_with_a_reference(self, client, app_module, brand,
+                                                                                monkeypatch):
+        monkeypatch.setattr(brand, 'ASK_FOR_UPDATES', True)
         before = _count(app_module)
         p = _payload(consent_updates=True)
         r = _post(client, p, ip='198.51.100.77')
@@ -282,7 +284,22 @@ class TestSubmit:
         for bad in ('javascript:alert(1)', ' JavaScript :alert(1)', 'data:text/html,x'):
             assert _errors(client, link=bad) == {'link': 'Check the website or social address.'}
 
-    def test_consents_are_strict_separate_and_kept_word_for_word(self, client, app_module, brand):
+    def test_updates_are_off_until_the_page_asks_for_them(self, client, app_module, brand):
+        """As it goes live: two boxes, no mailing address, an updates tick ignored."""
+        assert brand.ASK_FOR_UPDATES is False
+        for sent in (True, False, None):
+            row = _row(app_module, _store(client, consent_updates=sent))
+            assert row['consent_updates'] == 0
+            assert row['consent_text'] == (
+                f'[{brand.CONSENT_VERSION}] Ticked: {brand.CONSENT_AGE_TEXT} Ticked: {brand.CONSENT_CONTACT_TEXT} '
+                f'Shown beside the boxes: {brand.CONTACT_LINE}. Shown beside the story: {brand.NOTICE_SECRETS} '
+                f'{brand.NOTICE_IDEAS} Privacy notice linked: {brand.PRIVACY_VERSION}.')
+            assert 'Keele' not in row['consent_text'] and 'occasional updates' not in row['consent_text']
+        for needed in ('Anu Spirits Limited', '819-0257', 'sales@anuspirits.com'):
+            assert needed in brand.CONTACT_LINE
+
+    def test_consents_are_strict_separate_and_kept_word_for_word(self, client, app_module, brand, monkeypatch):
+        monkeypatch.setattr(brand, 'ASK_FOR_UPDATES', True)
         for almost in ('true', 'yes', 1, None, [True]):
             assert set(_errors(client, consent_age=almost, consent_contact=almost)) == {'consent_age', 'consent_contact'}
         for almost in ('true', 1):
@@ -571,7 +588,8 @@ class TestEmail:
         assert 'replyTo' not in mail.sent[-1], 'an odd address never reaches the mail service as reply-to'
         assert self._build(brand, email="o'neil+bar@example.com")[2].count("o'neil+bar@example.com") == 2
 
-    def test_updates_and_blanks_are_said_plainly(self, brand):
+    def test_updates_and_blanks_are_said_plainly(self, brand, monkeypatch):
+        monkeypatch.setattr(brand, 'ASK_FOR_UPDATES', True)
         _, page, text = self._build(brand, consent_updates=True, budget='', heard='', start='idea', company='', link='')
         assert 'Updates by email: Yes, they asked for them.' in text and 'Their own budget: Not answered' in text
         assert 'Heard of us through: Not answered' in text
@@ -963,9 +981,10 @@ def test_the_whole_path_speaks_postgres(client, app_module, brand, mail, tmp_pat
 
 
 def test_the_page_says_what_the_record_says():
-    """Run with BRAND_APPLICATION_HTML set to the finished page: the three
-    consent sentences, the sender line and the two notices word for word, a
-    link to the privacy notice, and every key and label."""
+    """Run with BRAND_APPLICATION_HTML set to the finished page: the consent
+    sentences, the line saying who is asking and the two notices word for
+    word, a link to the privacy notice, and every key and label. While updates
+    are off, the page has no third box and no street address."""
     page = os.environ.get('BRAND_APPLICATION_HTML') or ''
     if not os.path.exists(page):
         pytest.skip('set BRAND_APPLICATION_HTML to the page to run this')
@@ -973,15 +992,20 @@ def test_the_page_says_what_the_record_says():
     with open(page, encoding='utf-8') as f:
         src = f.read()
     plain = ' '.join(html.unescape(re.sub(r'<[^>]+>', ' ', src)).split())
-    for box, sentence in (('consent_age', mod.CONSENT_AGE_TEXT), ('consent_contact', mod.CONSENT_CONTACT_TEXT),
-                          ('consent_updates', mod.CONSENT_UPDATES_TEXT)):
+    boxes = [('consent_age', mod.CONSENT_AGE_TEXT), ('consent_contact', mod.CONSENT_CONTACT_TEXT)]
+    if mod.ASK_FOR_UPDATES:
+        boxes.append(('consent_updates', mod.CONSENT_UPDATES_TEXT))
+    else:
+        assert 'consent_updates' not in src, 'no updates box while updates are off'
+        assert 'keele' not in src.lower() and 'm3m' not in src.lower(), 'no street address on the page'
+    for box, sentence in boxes:
         label = re.search(r'<(\w+)[^>]*\bid="' + box + r'_text"[^>]*>(.*?)</\1>', src, re.S)
         assert label, f'{box}_text'
         assert ' '.join(html.unescape(re.sub(r'<[^>]+>', '', label.group(2))).split()) == sentence
     # The record says these were shown, so they have to be. Spacing is ignored,
     # because a tag may sit between any two words.
     squash = lambda text: re.sub(r'\s+', '', text)
-    for sentence in (mod.SENDER_LINE, mod.NOTICE_SECRETS, mod.NOTICE_IDEAS):
+    for sentence in (mod.who_is_asking(), mod.NOTICE_SECRETS, mod.NOTICE_IDEAS):
         assert squash(sentence) in squash(plain), sentence
     assert re.search(r'<a\b[^>]*href="[^"]*privacy', src), 'a link to the privacy notice'
     for table in (mod.START, mod.DRINK, mod.SERVICES, mod.MARKETS, mod.TIMING, mod.BUDGET, mod.HEARD):

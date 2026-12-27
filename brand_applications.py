@@ -127,6 +127,14 @@ CONSENT_UPDATES_TEXT = ('Please also send me occasional updates by email about A
 # boxes; two notices beside the story; and which privacy notice was linked.
 SENDER_LINE = ('Anu Spirits Limited, 918-3100 Keele St, North York ON M3M 0E1, '
                '+1 (647) 819-0257, sales@anuspirits.com')
+# Updates by email are off for now. Asking for that consent means showing a
+# mailing address beside the box, and which address goes on a public page is
+# the Director's call. While this is False the page has two boxes and the
+# shorter line below, and an updates tick is ignored. To turn it on: set it to
+# True, put the third box and SENDER_LINE on the page, use a new
+# CONSENT_VERSION.
+ASK_FOR_UPDATES = False
+CONTACT_LINE = 'Anu Spirits Limited, +1 (647) 819-0257, sales@anuspirits.com'
 NOTICE_SECRETS = ('Please do not send recipes, formulas, costings or anything confidential here. '
                   'Tell us what you want to build in a few plain sentences. If we both want to go '
                   'further, we can sign a confidentiality agreement first.')
@@ -243,7 +251,7 @@ def validate(payload):
         'story': _text(payload, 'story', errors, multiline=True),
         'consent_age': payload.get('consent_age') is True,
         'consent_contact': payload.get('consent_contact') is True,
-        'consent_updates': payload.get('consent_updates') is True,
+        'consent_updates': ASK_FOR_UPDATES and payload.get('consent_updates') is True,
         'source': intake._tag(payload.get('source')),
     }
     for key, message in _REQUIRED:
@@ -254,11 +262,17 @@ def validate(payload):
     return record, errors
 
 
+def who_is_asking():
+    """The line beside the boxes: with a mailing address only when the page
+    asks for consent to updates."""
+    return SENDER_LINE if ASK_FOR_UPDATES else CONTACT_LINE
+
+
 def consent_text(updates):
     """What the page said and which boxes were ticked, word for word."""
-    return (f'[{CONSENT_VERSION}] Ticked: {CONSENT_AGE_TEXT} Ticked: {CONSENT_CONTACT_TEXT} '
-            f"{'Ticked' if updates else 'Left blank'}: {CONSENT_UPDATES_TEXT} "
-            f'Shown beside the boxes: {SENDER_LINE}. Shown beside the story: {NOTICE_SECRETS} {NOTICE_IDEAS} '
+    third = f"{'Ticked' if updates else 'Left blank'}: {CONSENT_UPDATES_TEXT} " if ASK_FOR_UPDATES else ''
+    return (f'[{CONSENT_VERSION}] Ticked: {CONSENT_AGE_TEXT} Ticked: {CONSENT_CONTACT_TEXT} {third}'
+            f'Shown beside the boxes: {who_is_asking()}. Shown beside the story: {NOTICE_SECRETS} {NOTICE_IDEAS} '
             f'Privacy notice linked: {PRIVACY_VERSION}.')
 
 
