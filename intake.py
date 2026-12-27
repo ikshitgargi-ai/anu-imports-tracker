@@ -1139,9 +1139,11 @@ def _post_with_retry(url, headers, payload):
     return False, reason
 
 
-def send_email(subject, html_body, text_body, reply_to=''):
+def send_email(subject, html_body, text_body, reply_to='', sender_name=''):
     """Brevo first, then Resend, whichever keys are set, each with one retry
-    on a network error, 429 or 5xx. Returns the email_status to record."""
+    on a network error, 429 or 5xx. Returns the email_status to record.
+    sender_name: another form's own name on the same verified address
+    (brand_applications.py); blank keeps this form's sender."""
     brevo, resend = _email_keys()
     if not brevo and not resend:
         print('[intake] email not configured (BREVO_API_KEY and RESEND_API_KEY unset); the entry follows\n'
@@ -1150,7 +1152,10 @@ def send_email(subject, html_body, text_body, reply_to=''):
     to = [a.strip() for a in (os.environ.get('INTAKE_EMAIL_TO') or SALES_EMAIL).split(',') if a.strip()]
     reasons = []
     if brevo:
-        payload = {'sender': _brevo_sender(), 'to': [{'email': a} for a in to], 'subject': subject,
+        sender = _brevo_sender()
+        if sender_name:
+            sender['name'] = sender_name
+        payload = {'sender': sender, 'to': [{'email': a} for a in to], 'subject': subject,
                    'htmlContent': html_body, 'textContent': text_body}
         if reply_to:
             payload['replyTo'] = {'email': reply_to}

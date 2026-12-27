@@ -7,6 +7,7 @@ import sod_durability
 import sod_asof
 import rep_accounts
 import intake
+import brand_applications
 import route_engine
 import io
 import csv
@@ -12747,6 +12748,7 @@ _EXPORT_TABLES = [
     ('rep_account_meta',           'key'),       # roster migration marker (2026-11-02)
     ('territory_status_history',   'id'),        # territory placement audit (2026-11-02)
     ('customer_intake',            'ref'),       # venue intake from anuspirits.com/partner, with CASL consent (2026-12-20); restored by ref, append only
+    ('brand_applications',         'ref'),       # brand program applications from anuspirits.com, with CASL consent (2026-12-27); restored by ref, append only
     # Optional (large)
     ('sod_inventory',              None),  # 1M+ rows, only included with ?include=all
     ('inventory_history',          None),
@@ -12771,7 +12773,12 @@ _RETENTION_PROTECTED_TABLES = frozenset((
     'outreach_suppression', 'outreach_consent', 'outreach_log',
     'commission_credits', 'store_coverage',
     'customer_intake',  # venue intake entries and their consent record
+    'brand_applications',  # brand program applications and their consent record
 ))
+# Website form entries are matched on their ref and only ever added: a restore
+# never overwrites an entry already here, and the id is left to the database
+# so its sequence stays ahead of the rows.
+_REF_MATCHED_TABLES = ('customer_intake', 'brand_applications')
 
 
 # NB: _admin_token_ok / require_admin_token / require_app_origin are defined
@@ -12876,10 +12883,7 @@ def api_admin_import():
         table_mode = mode
         if mode == 'replace' and tname in _RETENTION_PROTECTED_TABLES:
             table_mode = 'merge' if pk else 'append'
-        if tname == 'customer_intake':
-            # Venue entries are matched on their ref and only ever added: a
-            # restore never overwrites an entry already here, and the id is
-            # left to the database so its sequence stays ahead of the rows.
+        if tname in _REF_MATCHED_TABLES:
             table_mode = 'append'
             cols = [c for c in cols if c != 'id']
         try:
@@ -12944,7 +12948,7 @@ def api_admin_import():
         if table_mode != mode:
             results[tname]['mode'] = table_mode
             results[tname]['note'] = ('entries are matched on ref and only added, never overwritten'
-                                      if tname == 'customer_intake' else
+                                      if tname in _REF_MATCHED_TABLES else
                                       'retention guard: protected table is never truncated')
 
     return jsonify({
@@ -17706,6 +17710,9 @@ def _send_backup_email(payload: dict):
     _intake_line = intake.backup_summary(payload.get('tables', {}).get('customer_intake'))
     if _intake_line:
         summary_lines += ['', _intake_line]
+    _brand_line = brand_applications.backup_summary(payload.get('tables', {}).get('brand_applications'))
+    if _brand_line:
+        summary_lines += ['', _brand_line]
     summary_lines += ['', 'To restore on a new host:',
                       '  1. Stand up the app on a new host pointed at a fresh Postgres DB',
                       '  2. Download this attachment',
@@ -30089,6 +30096,24 @@ if _sales_scheduler is not None:
         print('[INTAKE] Brevo key check two minutes after start, then weekly')
     except Exception as _e:
         print(f'[INTAKE] email retry job not added: {_e}')
+
+
+# Brand applications (the brand program form on anuspirits.com):
+# POST /api/public/brand-application, GET /api/brand-applications. Reading
+# takes the admin token or the owner passcode, as for the venue entries.
+# See brand_applications.py.
+brand_applications.register(app, get_conn=_sod_get_conn, use_postgres=USE_POSTGRES,
+                            reader_ok=_intake_reader_ok, client_ip=_client_ip)
+if _sales_scheduler is not None:
+    try:
+        from apscheduler.triggers.interval import IntervalTrigger as _BrandInterval
+        # Sends again any application email that did not go out. Held entries never send.
+        _sales_scheduler.add_job(brand_applications.retry_unsent_emails, _BrandInterval(minutes=15),
+                                 id='brand_application_email_retry', replace_existing=True,
+                                 max_instances=1, coalesce=True, misfire_grace_time=600)
+        print('[BRAND] email retry every 15 minutes')
+    except Exception as _e:
+        print(f'[BRAND] email retry job not added: {_e}')
 
 
 if __name__ == '__main__':
