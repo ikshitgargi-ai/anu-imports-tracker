@@ -415,10 +415,17 @@ def _security_headers(resp):
     resp.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
     resp.headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=(self)'
     resp.headers['X-XSS-Protection'] = '1; mode=block'
+    resp.headers['X-Robots-Tag'] = 'noindex, nofollow, noarchive'
     if request.path.startswith('/api'):
         resp.headers['Content-Security-Policy'] = "default-src 'none'; frame-ancestors 'none'"
         resp.headers['Cache-Control'] = resp.headers.get('Cache-Control', 'no-store')
     return resp
+
+
+@app.route('/robots.txt')
+def robots_txt():
+    """This is a private work tool: search robots are asked to stay out of all of it."""
+    return Response('User-agent: *\nDisallow: /\n', mimetype='text/plain')
 
 
 DB_DIR = os.environ.get('DB_DIR', BASE_DIR)
@@ -3075,6 +3082,7 @@ def api_route_district(district_name):
 # === EXPORT ===
 
 @app.route('/api/export/stores')
+@require_admin_token
 def export_stores_csv():
     rows = db_fetchall("SELECT * FROM stores ORDER BY store_number")
     output = io.StringIO()
@@ -3092,6 +3100,7 @@ def export_stores_csv():
 
 
 @app.route('/api/export/activities')
+@require_admin_token
 def export_activities_csv():
     rows = db_fetchall("""
         SELECT s.store_number, s.account, s.city, r.name as rep_name,
@@ -3115,6 +3124,7 @@ def export_activities_csv():
 
 
 @app.route('/api/export/pipeline')
+@require_admin_token
 def export_pipeline_csv():
     rows = db_fetchall("""
         SELECT s.store_number, s.account, s.address, s.city, s.postal,
@@ -3154,6 +3164,7 @@ def export_pipeline_csv():
 
 
 @app.route('/api/export/backup')
+@require_admin_token
 def export_backup():
     if not USE_POSTGRES and os.path.exists(DB_PATH):
         return send_file(DB_PATH, as_attachment=True,
@@ -12619,6 +12630,7 @@ def api_crm_store_inventory(store_number):
 
 # ------- Full-DB backup (JSON) -------
 @app.route('/api/crm/backup', methods=['GET'])
+@require_admin_token
 def api_crm_backup():
     """One-shot JSON dump of all CRM + SOD tables. Use for offline backup / disaster recovery.
 
@@ -26857,6 +26869,7 @@ def _log_event(event_type, entity_type, entity_id, actor, payload=None):
 
 
 @app.route('/api/crm/event-log', methods=['GET'])
+@require_admin_token
 def api_crm_event_log():
     """Append-only audit trail of every mutation."""
     days = int(request.args.get('days', 30))
