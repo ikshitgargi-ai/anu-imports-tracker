@@ -177,6 +177,8 @@ def _rate_limit_global():
     # Skip rate limiting for healthz / root — those are uptime probes
     if request.path in ('/healthz', '/'):
         return
+    if request.path.startswith('/api/public/'):  # counted in intake.py, where a refusal gives our email address
+        return
     ip = _client_ip()
     now = datetime.utcnow().timestamp()
     with _rate_lock:
@@ -190,6 +192,23 @@ def _rate_limit_global():
             for k in list(_rate_buckets.keys())[:200]:
                 if not _rate_buckets[k] or _rate_buckets[k][-1] < now - 60:
                     _rate_buckets.pop(k, None)
+
+
+@app.after_request
+def _read_to_the_end(resp):
+    """Reads what is left of a request that was answered early, so that the
+    line is free for the next one."""
+    line = request.environ.get('gunicorn.socket')
+    try:
+        if line:
+            line.settimeout(2)  # two seconds without a word: the rest is not coming
+        while request.stream.read(65536):
+            pass
+    except Exception:
+        pass
+    if line:
+        line.settimeout(None)
+    return resp
 
 
 @app.route('/api/admin/cache-stats', methods=['GET'])
@@ -229,6 +248,23 @@ except ImportError:
     print('[CORS] flask-cors not installed — frontend on different domain will be blocked')
 
 # Sentry (optional, no-op if SENTRY_DSN unset)
+_REPORTED_HEADERS = ('host', 'origin', 'user-agent', 'content-type', 'content-length')
+
+
+def _without_people(report, _hint):
+    """Reports say what went wrong, never who was here. Any step on the way to
+    us may write the caller's address into a header of its own, and some headers
+    are keys, so only harmless ones go along. What the public forms were holding
+    (answers and addresses, see intake.py) stays here too."""
+    asked = report.get('request') or {}
+    asked['headers'] = {k: v for k, v in (asked.get('headers') or {}).items() if k.lower() in _REPORTED_HEADERS}
+    for crash in (report.get('exception') or {}).get('values') or ():
+        for frame in (crash.get('stacktrace') or {}).get('frames') or ():
+            if frame.get('module') in ('intake', 'brand_applications'):
+                frame.pop('vars', None)
+    return report
+
+
 _sentry_dsn = os.environ.get('SENTRY_DSN', '').strip()
 if _sentry_dsn:
     try:
@@ -239,6 +275,9 @@ if _sentry_dsn:
             integrations=[FlaskIntegration()],
             traces_sample_rate=0.1,  # 10% of requests
             profiles_sample_rate=0.0,
+            max_request_body_size='never',  # what people typed
+            before_send=_without_people,
+            before_send_transaction=_without_people,
             environment=os.environ.get('SENTRY_ENV', 'production'),
             release=os.environ.get('GIT_COMMIT_SHA', 'unknown')[:7],
         )

@@ -87,7 +87,8 @@ def main():
     os.environ.update(DB_DIR=folder, ADMIN_TOKEN='local-test', BREVO_API_KEY='not-a-real-key',
                       INTAKE_RETRY_SECONDS='0', DISABLE_SCHEDULERS='1', SALVAGE_RESTORE_DISABLED='1')
     if not args.real_limits:
-        os.environ.update(INTAKE_LIMIT_HOUR='100000', INTAKE_LIMIT_DAY='100000', INTAKE_ATTEMPTS_HOUR='100000')
+        for name in ('LIMIT_HOUR', 'LIMIT_DAY', 'ATTEMPTS_HOUR'):
+            os.environ['INTAKE_' + name] = os.environ['INTAKE_WIDE_' + name] = '100000'
     # Some of the app's timers do not look at DISABLE_SCHEDULERS; without this
     # library none of them can start.
     sys.modules['apscheduler'] = None

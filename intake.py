@@ -22,8 +22,9 @@ Readers: GET  /api/intake           ?limit=N (max 500), ?format=csv
          The admin token or the owner passcode only: venue contact details
          are not shown to a rep session.
 
-No IP address is stored; the per connection limit lives in memory only, in
-books capped at 10,000 keys.
+No IP address is stored or logged. The limits live in memory only, in books
+of at most 10,000 keys, and each form counts twice: the visitor's own address
+and, far wider, the address that connects to us (see client_keys).
 Nothing here deletes or overwrites an entry; managers read, sales follows up.
 
 app.py calls register(app, ...) once and passes every dependency in, so this
@@ -33,6 +34,7 @@ gunicorn).
 import csv
 import html
 import io
+import ipaddress
 import json
 import math
 import os
@@ -152,10 +154,23 @@ def _env_int(name, default):
         return default
 
 
+# The setting and its default for: entries an hour, entries a day, tries an
+# hour. A setting that is not a number counts as not set.
+# The wide numbers look after honest visitors first, who share one of Vercel's
+# addresses. 150 a day is less than the 200 emails a day (INTAKE_DAILY_CAP), so
+# one caller cannot use up the emails and leave everybody else's entries held.
+# 600 tries an hour take twenty people at their own limit, so a few who send
+# nothing but broken forms cannot shut the form for the rest.
+VISITOR_LIMITS = (('INTAKE_LIMIT_HOUR', 5), ('INTAKE_LIMIT_DAY', 20), ('INTAKE_ATTEMPTS_HOUR', 30))
+WIDE_LIMITS = (('INTAKE_WIDE_LIMIT_HOUR', 60), ('INTAKE_WIDE_LIMIT_DAY', 150), ('INTAKE_WIDE_ATTEMPTS_HOUR', 600))
+TOO_MANY = f'We have received several entries from this connection. Please try again later, or email {SALES_EMAIL}.'
+
+
 class _Limiter:
     """Per client key, in memory only (one gunicorn worker on Render).
-    `accepted` counts answers of 201 (stored entries and dropped bots);
+    `accepted` counts entries (_TwoLimits.take says which);
     `attempts` counts every POST so a script cannot hammer validation.
+    `limits` is VISITOR_LIMITS or WIDE_LIMITS, read again at every request.
 
     Both books are bounded whatever a sender does: keys are cut to 64
     characters, each book holds at most MAX_KEYS keys (the least recently
@@ -166,9 +181,10 @@ class _Limiter:
     KEY_LEN = 64
     PRUNE_EVERY = 60.0
 
-    def __init__(self):
+    def __init__(self, limits=VISITOR_LIMITS):
+        self.limits = limits
         self.lock = threading.Lock()
-        self.accepted = OrderedDict()   # key -> deque of 201 times, last 24 hours
+        self.accepted = OrderedDict()   # key -> deque of entry times, last 24 hours
         self.attempts = OrderedDict()   # key -> deque of POST times, last hour
         self._pruned_at = 0.0
 
@@ -203,32 +219,43 @@ class _Limiter:
                     break
                 book.popitem(last=False)
 
+    def _full(self, k, now, tries=True):
+        """Whether this key has used up one of its limits; tries=False looks at
+        its entries only. The lock is held."""
+        per_hour, per_day, attempts_hour = (_env_int(name, default) for name, default in self.limits)
+        att, acc = self.attempts.get(k, ()), self.accepted.get(k, ())
+        self._trim(att, now - 3600)
+        self._trim(acc, now - 86400)
+        return ((tries and len(att) >= attempts_hour) or len(acc) >= per_day
+                or sum(1 for t in acc if t >= now - 3600) >= per_hour)
+
+    def full(self, ip, tries=True):
+        """The same question. Only looks: nothing is recorded."""
+        with self.lock:
+            return self._full(self.key(ip), time.time(), tries)
+
     def check(self, ip):
         """Records the attempt; returns an error message when over a limit."""
         now = time.time()
         k = self.key(ip)
-        per_hour = _env_int('INTAKE_LIMIT_HOUR', 5)
-        per_day = _env_int('INTAKE_LIMIT_DAY', 20)
-        attempts_hour = _env_int('INTAKE_ATTEMPTS_HOUR', 30)
         with self.lock:
             self._prune(now)
+            full = self._full(k, now)
             att = self._book_entry(self.attempts, k)
-            self._trim(att, now - 3600)
-            if len(att) <= attempts_hour:
+            if len(att) <= _env_int(*self.limits[2]):
                 att.append(now)
-            acc = self.accepted.get(k)
-            if acc is not None:
-                self._trim(acc, now - 86400)
-            n_day = len(acc) if acc else 0
-            n_hour = sum(1 for t in acc if t >= now - 3600) if acc else 0
-            if len(att) > attempts_hour or n_hour >= per_hour or n_day >= per_day:
-                return ('We have received several entries from this connection. '
-                        f'Please try again later, or email {SALES_EMAIL}.')
-        return None
+        return TOO_MANY if full else None
 
     def hit(self, ip):
         with self.lock:
             self._book_entry(self.accepted, self.key(ip)).append(time.time())
+
+    def unhit(self, ip):
+        """Takes this key's latest entry out of the count again."""
+        with self.lock:
+            acc = self.accepted.get(self.key(ip))
+            if acc:
+                acc.pop()
 
     def reset(self):
         with self.lock:
@@ -237,7 +264,66 @@ class _Limiter:
             self._pruned_at = 0.0
 
 
-limiter = _Limiter()
+class _TwoLimits:
+    """The limits of one form. `visitor` counts one person; `wide` counts the
+    connection, which on the website is one of Vercel's and shared by many
+    (see client_keys). Whichever is full first refuses, with the same message.
+
+    Every call takes the request itself, so a form never holds an address and
+    a crash report, which carries a function's variables, cannot show one."""
+
+    def __init__(self):
+        self.lock = threading.Lock()  # for take(): looking and counting in one go
+        self.visitor = _Limiter(VISITOR_LIMITS)
+        self.wide = _Limiter(WIDE_LIMITS)
+        # Its lists are far longer, so it holds a tenth of the keys. That is
+        # plenty: a connecting address cannot be invented.
+        self.wide.MAX_KEYS = _Limiter.MAX_KEYS // 10
+
+    def check(self, request, client_ip):
+        """Records the attempt; returns an error message when over a limit.
+
+        The order matters. Once the wide count is full, a caller who invents
+        addresses adds no more of them to the visitor book. And a try that
+        the visitor's own limit refuses stays out of the wide count, so one
+        person hammering never shuts out the others on the same connection."""
+        visitor, connection = client_keys(request, client_ip)
+        if self.wide.full(connection):
+            return TOO_MANY
+        return self.visitor.check(visitor) or self.wide.check(connection)
+
+    def take(self, request, client_ip, stored=True):
+        """Counts an entry just before it is stored, so that many sent at the
+        same moment cannot all slip past check(). Returns an error message
+        when no place is left.
+
+        The visitor's count takes every entry answered with a 201. The wide
+        count takes only what is stored: a robot in the trap (stored=False)
+        or a copy (give_back) must never use up the places of the others who
+        come through the same connection."""
+        visitor, connection = client_keys(request, client_ip)
+        with self.lock:
+            if self.visitor.full(visitor, tries=False) or (stored and self.wide.full(connection, tries=False)):
+                return TOO_MANY
+            self.visitor.hit(visitor)
+            if stored:
+                self.wide.hit(connection)
+        return None
+
+    def give_back(self, request, client_ip, copy=False):
+        """The entry was not stored after all. A copy of an earlier entry was
+        still answered with a 201, so the visitor's place stays used."""
+        visitor, connection = client_keys(request, client_ip)
+        self.wide.unhit(connection)
+        if not copy:
+            self.visitor.unhit(visitor)
+
+    def reset(self):
+        self.visitor.reset()
+        self.wide.reset()
+
+
+limiter = _TwoLimits()
 
 # -- Cleaning and validation ------------------------------------------------
 _CTRL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
@@ -1364,16 +1450,66 @@ def backup_summary(table):
             f'{held} held past the daily ceiling (GET /api/intake lists them).')
 
 
+# [IPv6], [IPv6]:port or IPv4:port, as some proxies write an address.
+_BRACKETS_OR_PORT = re.compile(r'\[([^\]]+)\](?::[0-9]+)?|([0-9.]+):[0-9]+')
+# Addresses used inside homes, offices, phone networks and machines, and those
+# nobody can have. Many people share one, so in first place it does not say who
+# is visiting. The ranges kept for examples are left out: tests use them.
+_NOT_A_VISITOR = tuple(ipaddress.ip_network(net) for net in (
+    '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12',
+    '192.168.0.0/16', '224.0.0.0/3', '::/8', 'fc00::/7', 'fe80::/10', 'ff00::/8'))
+
+
+def _address(value):
+    """The IP address in one header value, or None when it is not one.
+    Spaces, quotes, brackets and a port come off, and an IPv4 address written
+    as IPv6 is given back as IPv4."""
+    text = (value or '').strip(' \t"')
+    found = _BRACKETS_OR_PORT.fullmatch(text)
+    if found:
+        text = found.group(1) or found.group(2)
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    return getattr(addr, 'ipv4_mapped', None) or addr
+
+
+def _counted_as(addr, block=64):
+    """The key an address is counted under. IPv6 is handed out in blocks, so
+    a whole block counts as one. One home or one phone holds a /64."""
+    if addr is None:
+        return 'unknown'
+    if addr.version == 6:
+        rest = 128 - block
+        return str(ipaddress.IPv6Network((int(addr) >> rest << rest, block)))
+    return str(addr)
+
+
 _seen_headers = {'logged': False}
 
 
-def client_key(request, fallback):
-    """What the per connection limit counts; never stored. Cloudflare, in
-    front of Render, sets CF-Connecting-IP and overwrites any copy a sender
-    adds, so it is read first (INTAKE_CLIENT_IP_HEADER names another header,
-    or 'none' to skip). Falls back to the app's own client_ip(). The first
-    request logs which proxy headers arrived and how many X-Forwarded-For
-    hops, never their values, so the setup can be checked from the logs."""
+def client_keys(request, client_ip):
+    """Who the limits count, as (visitor, connection); never stored or logged.
+
+    A form on the website reaches us through Vercel, then Cloudflare, then
+    Render. Vercel writes the visitor's address into X-Forwarded-For over
+    anything the visitor sent, and each step after it adds the address that
+    called it at the end, so the first address is the visitor. Cloudflare
+    puts the address that called it into CF-Connecting-IP, over any copy a
+    sender adds: one of Vercel's for the website, the caller's own for anyone
+    who comes straight to this server. Such a caller can invent the first
+    address but not the connecting one, so both are counted (_TwoLimits).
+
+    An IPv6 connection counts by its /48. A rented server or a free tunnel can
+    hold one, and would otherwise be a new caller with each of its 65,536 /64s.
+    Our name has no IPv6 address, but Cloudflare takes such calls all the same.
+
+    A first address that is missing, broken or an inner one gives way to the
+    connecting address. Without CF-Connecting-IP that is the app's own
+    client_ip(), then whoever is on the line. The first request logs which
+    proxy headers arrived and how many X-Forwarded-For hops, never their
+    values, so the setup can be checked from the logs."""
     if not _seen_headers['logged']:
         _seen_headers['logged'] = True
         present = [h for h in ('CF-Connecting-IP', 'True-Client-IP', 'X-Real-IP', 'Forwarded',
@@ -1381,14 +1517,16 @@ def client_key(request, fallback):
         hops = len([x for x in (request.headers.get('X-Forwarded-For') or '').split(',') if x.strip()])
         print(f'[intake] proxy headers on first request: {present or "none"}; '
               f'X-Forwarded-For hops: {hops}', flush=True)
-    name = (os.environ.get('INTAKE_CLIENT_IP_HEADER') or 'CF-Connecting-IP').strip()
-    value = '' if name.lower() == 'none' else (request.headers.get(name) or '').strip()
-    if not value:
-        try:
-            value = (fallback() or '').strip()
-        except Exception:
-            value = ''
-    return _Limiter.key(value)
+    try:
+        own_reading = client_ip()
+    except Exception:
+        own_reading = ''
+    connection = (_address(request.headers.get('CF-Connecting-IP')) or _address(own_reading)
+                  or _address(request.remote_addr))
+    visitor = _address((request.headers.get('X-Forwarded-For') or '').partition(',')[0])
+    if visitor is None or any(visitor in net for net in _NOT_A_VISITOR):
+        visitor = connection
+    return _counted_as(visitor), _counted_as(connection, 48)
 
 
 def _row_dict(row):
@@ -1496,8 +1634,7 @@ def register(app, *, get_conn, use_postgres, manager_ok, client_ip, norm_name, r
             return ('', 204) if origin_allowed(origin) else ('', 403)
         if origin and not origin_allowed(origin):
             return fail(403, 'This form only takes entries from anuspirits.com.')
-        ip = client_key(request, client_ip)
-        over = limiter.check(ip)
+        over = limiter.check(request, client_ip)
         if over:
             return fail(429, over)
         if request.content_length is not None and request.content_length > MAX_BODY:
@@ -1516,7 +1653,7 @@ def register(app, *, get_conn, use_postgres, manager_ok, client_ip, norm_name, r
 
         bot = is_bot(payload)
         if bot:
-            limiter.hit(ip)
+            limiter.take(request, client_ip, stored=False)
             print(f'[intake] dropped a likely bot ({bot}); email_status would be skipped_bot', flush=True)
             return jsonify({'ok': True, 'ref': new_ref()}), 201
 
@@ -1524,6 +1661,9 @@ def register(app, *, get_conn, use_postgres, manager_ok, client_ip, norm_name, r
         if errors:
             return jsonify({'ok': False, 'errors': errors}), 400
 
+        over = limiter.take(request, client_ip)
+        if over:
+            return fail(429, over)
         conn = None
         held = False
         try:
@@ -1536,10 +1676,11 @@ def register(app, *, get_conn, use_postgres, manager_ok, client_ip, norm_name, r
                 # answer): same reference, nothing stored, no second email.
                 print(f'[intake] same entry sent again within {DUPLICATE_MINUTES} minutes; '
                       f'answered with {dup}', flush=True)
-                limiter.hit(ip)  # every 201 counts toward the per connection limit
+                limiter.give_back(request, client_ip, copy=True)
                 return jsonify({'ok': True, 'ref': dup}), 201
             n_day = stored_last_24h(conn, use_postgres)
             if n_day >= _env_int('INTAKE_HARD_CAP', 2000):
+                limiter.give_back(request, client_ip)
                 print('[intake] hard ceiling reached; entry refused', flush=True)
                 return fail(429, 'We have had a lot of entries today. Please email it to '
                                  f'{SALES_EMAIL}, or try again later.')
@@ -1550,6 +1691,7 @@ def register(app, *, get_conn, use_postgres, manager_ok, client_ip, norm_name, r
                 print('[intake] daily ceiling passed; entry stored as held, no email', flush=True)
             row_id, ref, created = store(conn, use_postgres, record, held=held, fp=fp)
         except Exception as ex:
+            limiter.give_back(request, client_ip)
             # Keep the entry in the logs so it can be keyed in by hand.
             print(f'[intake] STORE FAILED ({type(ex).__name__}: {ex}); entry follows\n'
                   + json.dumps(record, default=str), flush=True)
@@ -1560,7 +1702,6 @@ def register(app, *, get_conn, use_postgres, manager_ok, client_ip, norm_name, r
                     conn.close()
                 except Exception:
                     pass
-        limiter.hit(ip)
         if not held:
             _spawn(_after_store, row_id, ref, record, created)
         return jsonify({'ok': True, 'ref': ref}), 201

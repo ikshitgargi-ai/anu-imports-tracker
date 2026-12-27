@@ -277,7 +277,7 @@ class TestSubmit:
         for i in range(5):
             assert _post(client, _unique(), f'10.9.9.{i}', headers={'CF-Connecting-IP': '203.0.113.5'}).status_code == 201
         r = _post(client, _unique(), '10.9.9.99', headers={'CF-Connecting-IP': '203.0.113.5'})
-        assert r.status_code == 429, 'a fresh X-Forwarded-For does not reset the count'
+        assert r.status_code == 429, 'a fresh inner address in X-Forwarded-For does not reset the count'
         assert _post(client, _unique(), '10.9.9.99', headers={'CF-Connecting-IP': '203.0.113.6'}).status_code == 201
 
     def test_oversize_and_non_json_refused(self, client, app_module):

@@ -12,10 +12,11 @@ for 30 days (retry_unsent_emails).
 
 This is the sister of the venue form (intake.py) and borrows its checks by
 import: the website origins it accepts, the size cap, the honeypot and the
-minimum fill time, the per connection limits, the daily hold, the cleaning of
-text, the do-not-contact list and the sending itself (Brevo, then Resend).
-The same settings (INTAKE_LIMIT_HOUR and the rest) apply to both forms, and
-each form keeps its own count, so a busy day on one never closes the other.
+minimum fill time, the limits per visitor and per connection, the daily hold,
+the cleaning of text, the do-not-contact list and the sending itself (Brevo,
+then Resend). The same settings (INTAKE_LIMIT_HOUR and the rest) apply to both
+forms, and each form keeps its own count, so a busy day on one never closes
+the other.
 
 Past the daily ceiling (INTAKE_DAILY_CAP, 200) an entry is still stored, as
 status 'held' with no email. Only the hard stop (INTAKE_HARD_CAP, 2000 in 24
@@ -154,7 +155,7 @@ SENDER_NAME = 'Anu Spirits brand applications'
 # Minutes to wait after each failed try; the last one repeats, once a day.
 RETRY_GAPS_MIN = (10, 15, 30, 60, 120, 240, 480, 1440)
 
-limiter = intake._Limiter()  # this form's own count, same limits as the venue form
+limiter = intake._TwoLimits()  # this form's own counts, same limits as the venue form
 
 
 # -- Validation -------------------------------------------------------------
@@ -805,8 +806,7 @@ def register(app, *, get_conn, use_postgres, reader_ok, client_ip):
             return ('', 204) if intake.origin_allowed(origin) else ('', 403)
         if origin and not intake.origin_allowed(origin):
             return refuse(403, 'This form only takes applications from anuspirits.com.')
-        ip = intake.client_key(request, client_ip)
-        over = limiter.check(ip)
+        over = limiter.check(request, client_ip)
         if over:
             return refuse(429, over)
         too_large = 'That application is too large. Please shorten your story and try again.'
@@ -826,25 +826,31 @@ def register(app, *, get_conn, use_postgres, reader_ok, client_ip):
 
         bot = intake.is_bot(payload)
         if bot:
-            limiter.hit(ip)
+            limiter.take(request, client_ip, stored=False)
             print(f'[brand] dropped a likely bot ({bot}); nothing stored', flush=True)
             return jsonify({'ok': True, 'ref': new_ref()}), 201
 
         record, errors = validate(payload)
         if errors:
             return jsonify({'ok': False, 'errors': errors}), 400
+        over = limiter.take(request, client_ip)
+        if over:
+            return refuse(429, over)
         try:
             outcome, ref, row_id, created = save(record)
         except Exception as ex:
+            limiter.give_back(request, client_ip)
             # Kept in the log, so a person can still key the entry in by hand.
             print(f'[brand] STORE FAILED ({type(ex).__name__}: {ex}); entry follows\n'
                   + json.dumps(record, default=str), flush=True)
             return refuse(503, f'We could not save this just now. Please try again, or email {intake.SALES_EMAIL}.')
         if outcome == 'full':
+            limiter.give_back(request, client_ip)
             print('[brand] hard ceiling reached; entry refused', flush=True)
             return refuse(429, 'We have had a lot of applications today. Please email yours to '
                                f'{intake.SALES_EMAIL}, or try again later.')
-        limiter.hit(ip)  # every 201 counts toward the per connection limit
+        if outcome == 'again':
+            limiter.give_back(request, client_ip, copy=True)
         if outcome == 'new':
             try:
                 _spawn(_after_store, row_id, ref, record, created)
