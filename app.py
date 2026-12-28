@@ -6,6 +6,7 @@ import os
 import sod_durability
 import sod_asof
 import rep_accounts
+import door_locks
 import intake
 import brand_applications
 import route_engine
@@ -179,36 +180,19 @@ def _rate_limit_global():
         return
     if request.path.startswith('/api/public/'):  # counted in intake.py, where a refusal gives our email address
         return
-    ip = _client_ip()
+    ip = door_locks.where_from()
     now = datetime.utcnow().timestamp()
     with _rate_lock:
         bucket = _rate_buckets.setdefault(ip, _deque())
         while bucket and bucket[0] < now - 1.0:
             bucket.popleft()
         if len(bucket) >= 50:  # 50 req/sec per IP
-            return jsonify({'error': 'rate limit — slow down (max 50/sec/IP)'}), 429
+            return jsonify({'error': 'Too many requests at once. Slow down: 50 a second at most.'}), 429
         bucket.append(now)
         if len(_rate_buckets) > 1000:
             for k in list(_rate_buckets.keys())[:200]:
                 if not _rate_buckets[k] or _rate_buckets[k][-1] < now - 60:
                     _rate_buckets.pop(k, None)
-
-
-@app.after_request
-def _read_to_the_end(resp):
-    """Reads what is left of a request that was answered early, so that the
-    line is free for the next one."""
-    line = request.environ.get('gunicorn.socket')
-    try:
-        if line:
-            line.settimeout(2)  # two seconds without a word: the rest is not coming
-        while request.stream.read(65536):
-            pass
-    except Exception:
-        pass
-    if line:
-        line.settimeout(None)
-    return resp
 
 
 @app.route('/api/admin/cache-stats', methods=['GET'])
@@ -249,18 +233,15 @@ except ImportError:
 
 # Sentry (optional, no-op if SENTRY_DSN unset)
 _REPORTED_HEADERS = ('host', 'origin', 'user-agent', 'content-type', 'content-length')
+_TAKES_A_PIN = ('api_auth_login', 'api_reps_create', 'api_reps_update')
 
 
 def _without_people(report, _hint):
-    """Reports say what went wrong, never who was here. Any step on the way to
-    us may write the caller's address into a header of its own, and some headers
-    are keys, so only harmless ones go along. What the public forms were holding
-    (answers and addresses, see intake.py) stays here too."""
     asked = report.get('request') or {}
     asked['headers'] = {k: v for k, v in (asked.get('headers') or {}).items() if k.lower() in _REPORTED_HEADERS}
     for crash in (report.get('exception') or {}).get('values') or ():
         for frame in (crash.get('stacktrace') or {}).get('frames') or ():
-            if frame.get('module') in ('intake', 'brand_applications'):
+            if frame.get('module') in ('intake', 'brand_applications', 'door_locks', 'rep_accounts') or frame.get('function') in _TAKES_A_PIN:
                 frame.pop('vars', None)
     return report
 
@@ -324,13 +305,13 @@ def _require_api_key():
         return jsonify({'error': 'forbidden', 'detail': 'Invalid API key.'}), 403
 
 
+door_locks.install(app, 'imports', lambda: _sod_get_conn(), USE_POSTGRES)
+
+
 def _admin_token_ok() -> bool:
-    """Verify X-Admin-Token header against ADMIN_TOKEN env var.
-    If ADMIN_TOKEN is not set, only allow from localhost (dev convenience).
-    """
     expected = os.environ.get('ADMIN_TOKEN', '').strip()
     if not expected:
-        return request.remote_addr in ('127.0.0.1', '::1', 'localhost')
+        return False
     got = request.headers.get('X-Admin-Token', '').strip()
     if not got or len(got) != len(expected):
         return False
@@ -1937,12 +1918,12 @@ def api_store_snapshot(store_id):
 
     return jsonify({
         'store': dict(store),
-        'activities': [dict(a) for a in activities],
+        'activities': [door_locks.without_position(dict(a)) for a in activities],
         'summary': {r['activity_type']: {'count': r['count'], 'last_date': str(r['last_date']) if r['last_date'] else None} for r in summary},
-        'followups': [dict(f) for f in followups],
+        'followups': [door_locks.without_position(dict(f)) for f in followups],
         'last_note': dict(last_note) if last_note else None,
         'total_activities': len(activities),
-        'first_contact': dict(activities[-1]) if activities else None,
+        'first_contact': door_locks.without_position(dict(activities[-1])) if activities else None,
     })
 
 
@@ -1953,7 +1934,7 @@ def api_reps():
     retires them; a new rep appears the moment they are added."""
     conn, cur = _rep_cursor_conn()
     try:
-        return jsonify(rep_accounts.list_reps(cur, USE_POSTGRES))
+        return jsonify([door_locks.without_contacts(r) for r in rep_accounts.list_reps(cur, USE_POSTGRES)])
     finally:
         conn.close()
 
@@ -2008,18 +1989,7 @@ def _session_rep_from_request():
 
 
 def _manager_ok():
-    """Admin token (only when one is configured; no localhost convenience),
-    the owner passcode, or a signed-in manager or owner."""
-    expected_admin = (os.environ.get('ADMIN_TOKEN') or '').strip()
-    got_admin = (request.headers.get('X-Admin-Token') or '').strip()
-    if expected_admin and got_admin and len(got_admin) == len(expected_admin) and _hmac.compare_digest(got_admin, expected_admin):
-        return True
-    expected = (os.environ.get('OWNER_PASSCODE') or '').strip()
-    given = (request.headers.get('X-Owner-Passcode') or '').strip()
-    if expected and given and len(given) == len(expected) and _hmac.compare_digest(given, expected):
-        return True
-    rep = _session_rep_from_request()
-    return bool(rep and rep.get('role') in ('manager', 'owner'))
+    return door_locks.may_open(door_locks.KEY, door_locks.MANAGER)
 
 
 def require_manager(fn):
@@ -2028,9 +1998,18 @@ def require_manager(fn):
     @wraps(fn)
     def wrapped(*args, **kwargs):
         if not _manager_ok():
-            return jsonify({'error': 'forbidden', 'detail': 'Sign in as a manager or owner, or provide the owner passcode.'}), 403
+            return jsonify({'error': 'forbidden', 'detail': 'Sign in as a manager or owner with a PIN of 6 digits or more, or give the owner key.'}), 403
         return fn(*args, **kwargs)
     return wrapped
+
+
+def _owner_untouched(cur, role, rep_id=None, name=None):
+    if rep_id is None:
+        name = ' '.join(str(name or '').split())
+    row = rep_accounts.get_rep(cur, USE_POSTGRES, rep_id=rep_id, name=name) or {}
+    if 'owner' not in (role, row.get('role')) or door_locks.may_open(door_locks.KEY, door_locks.OWNER):
+        return None
+    return jsonify({'error': 'forbidden', 'detail': 'Only an owner with a PIN of 6 digits or more, or the owner key, can do that.'}), 403
 
 
 @app.route('/api/reps/all', methods=['GET'])
@@ -2049,6 +2028,9 @@ def api_reps_create():
     body = request.get_json(silent=True) or {}
     conn, cur = _rep_cursor_conn()
     try:
+        refused = _owner_untouched(cur, body.get('role'), name=body.get('name'))
+        if refused:
+            return refused
         rep = rep_accounts.create_or_reactivate(
             cur, USE_POSTGRES, body.get('name'), role=body.get('role') or 'rep',
             email=body.get('email') or '', phone=body.get('phone') or '', pin=body.get('pin'),
@@ -2077,6 +2059,9 @@ def api_reps_update(rep_id):
     allowed = {k: body[k] for k in ('active', 'role', 'email', 'phone', 'notes', 'pin') if k in body}
     conn, cur = _rep_cursor_conn()
     try:
+        refused = _owner_untouched(cur, allowed.get('role'), rep_id=rep_id)
+        if refused:
+            return refused
         rep = rep_accounts.update_rep(cur, USE_POSTGRES, rep_id, allowed)
         conn.commit()
     except ValueError as e:
@@ -2108,7 +2093,7 @@ def api_auth_login():
         conn.close()
     if not ok:
         return jsonify(payload), (401 if payload.get('pin_required') else 404)
-    return jsonify(payload)
+    return jsonify(dict(payload, rep=door_locks.without_contacts(payload['rep'])))
 
 
 @app.route('/api/auth/logout', methods=['POST'])
@@ -2129,8 +2114,7 @@ def api_auth_me():
     rep = _session_rep_from_request()
     if not rep:
         return jsonify({'error': 'not signed in'}), 401
-    return jsonify(rep)
-
+    return jsonify(door_locks.without_contacts(rep))
 
 
 @app.route('/api/activities', methods=['POST'])
@@ -2228,7 +2212,7 @@ def api_activities_for_store(store_id):
     rows = db_fetchall(query, params)
     result = []
     for r in rows:
-        d = dict(r)
+        d = door_locks.without_position(dict(r))
         for k, v in d.items():
             if isinstance(v, datetime):
                 d[k] = v.isoformat()
@@ -2286,7 +2270,7 @@ def api_dashboard():
     # Serialize datetimes
     recent_list = []
     for r in recent:
-        d = dict(r)
+        d = door_locks.without_position(dict(r))
         for k, v in d.items():
             if isinstance(v, datetime):
                 d[k] = v.isoformat()
@@ -2342,8 +2326,7 @@ def api_followups():
                 elif hasattr(v, 'isoformat'):
                     d[k] = v.isoformat()
             result.append(d)
-        # If followups table is empty, migrate from activities
-        if not result:
+        if not result and not db_fetchone("SELECT id FROM followups LIMIT 1"):
             old_rows = db_fetchall("""
                 SELECT a.*, s.store_number, s.account, s.city, s.address, r.name as rep_name
                 FROM activities a JOIN stores s ON a.store_id=s.id JOIN reps r ON a.rep_id=r.id
@@ -2351,7 +2334,7 @@ def api_followups():
                 ORDER BY a.follow_up_date ASC
             """)
             for r in old_rows:
-                d = dict(r)
+                d = door_locks.without_position(dict(r))
                 # Migrate to followups table
                 try:
                     if USE_POSTGRES:
@@ -2383,7 +2366,7 @@ def api_followups():
         """)
         result = []
         for r in rows:
-            d = dict(r)
+            d = door_locks.without_position(dict(r))
             for k, v in d.items():
                 if isinstance(v, datetime):
                     d[k] = v.isoformat()
@@ -3121,7 +3104,6 @@ def api_route_district(district_name):
 # === EXPORT ===
 
 @app.route('/api/export/stores')
-@require_admin_token
 def export_stores_csv():
     rows = db_fetchall("SELECT * FROM stores ORDER BY store_number")
     output = io.StringIO()
@@ -3139,7 +3121,6 @@ def export_stores_csv():
 
 
 @app.route('/api/export/activities')
-@require_admin_token
 def export_activities_csv():
     rows = db_fetchall("""
         SELECT s.store_number, s.account, s.city, r.name as rep_name,
@@ -3163,7 +3144,6 @@ def export_activities_csv():
 
 
 @app.route('/api/export/pipeline')
-@require_admin_token
 def export_pipeline_csv():
     rows = db_fetchall("""
         SELECT s.store_number, s.account, s.address, s.city, s.postal,
@@ -3203,11 +3183,9 @@ def export_pipeline_csv():
 
 
 @app.route('/api/export/backup')
-@require_admin_token
 def export_backup():
     if not USE_POSTGRES and os.path.exists(DB_PATH):
-        return send_file(DB_PATH, as_attachment=True,
-                         download_name=f'anu_imports_backup_{datetime.now().strftime("%Y%m%d_%H%M")}.db')
+        return door_locks.send_clean_copy(DB_PATH, f'anu_imports_backup_{datetime.now().strftime("%Y%m%d_%H%M")}.db')
     # For PostgreSQL, export all data as JSON
     stores = db_fetchall("SELECT * FROM stores ORDER BY store_number")
     activities = db_fetchall("""
@@ -6644,6 +6622,8 @@ def api_daily_health_check():
     Always returns 200 with full report (use 'healthy' field to alert).
     """
     auto_recover = request.method == 'POST'
+    if auto_recover and not (_request_origin_ok() or _admin_token_ok()):
+        return jsonify({'error': 'forbidden', 'detail': 'Repairs need the app or the owner key.'}), 403
     report = _daily_health_check(auto_recover=auto_recover)
     return jsonify(report)
 
@@ -10181,7 +10161,7 @@ def api_sales_brief():
     user = (f"Venue: {name}. Type: {kind}. City: {city}. Pipeline stage: {status}. "
             f"Suggested lead SKUs: {lead}. Has phone: {'yes' if phone else 'no'}. "
             f"Notes: {notes[:300]}")
-    ai = _claude_complete(system, user, max_tokens=220)
+    ai = _claude_complete(system, user, max_tokens=220) if door_locks.may_ask() else None
     return jsonify({'account_id': account_id, 'ai': bool(ai),
                     'brief': ai or free,
                     'source': AI_MODEL if ai else 'free rule-based'})
@@ -12669,15 +12649,7 @@ def api_crm_store_inventory(store_number):
 
 # ------- Full-DB backup (JSON) -------
 @app.route('/api/crm/backup', methods=['GET'])
-@require_admin_token
 def api_crm_backup():
-    """One-shot JSON dump of all CRM + SOD tables. Use for offline backup / disaster recovery.
-
-    Pipe to a file:  curl https://.../api/crm/backup > backup-$(date +%F).json
-
-    For a complete plug-and-play export including audit + inventory tables, use
-    /api/admin/export instead.
-    """
     db = get_db()
     tables = [
         'territories', 'stores', 'horeca_accounts', 'sales_goals',
@@ -12698,6 +12670,7 @@ def api_crm_backup():
                 rows_raw = db.execute(f"SELECT * FROM {t}").fetchall()
                 cols = [d[0] for d in db.execute(f"SELECT * FROM {t} LIMIT 0").description]
                 rows = [dict(zip(cols, [_json_safe(v) for v in row])) for row in rows_raw]
+            cols, rows = door_locks.without_secrets(t, cols, rows)
             out['tables'][t] = {'row_count': len(rows), 'rows': rows}
         except Exception as e:
             out['tables'][t] = {'error': str(e)}
@@ -12847,7 +12820,7 @@ def api_admin_export():
 
     Returns: { generated_at, schema_version, include, tables: {name: {row_count, rows}} }
     """
-    if not _admin_token_ok():
+    if not door_locks.has_key():
         return jsonify({'error': 'forbidden — set X-Admin-Token header'}), 403
 
     include = request.args.get('include', 'core')
@@ -12880,6 +12853,7 @@ def api_admin_export():
                 rows_raw = db.execute(f"SELECT * FROM {tname}").fetchall()
                 cols = [d[0] for d in db.execute(f"SELECT * FROM {tname} LIMIT 0").description]
                 rows = [dict(zip(cols, [_json_safe(v) for v in row])) for row in rows_raw]
+            cols, rows = door_locks.without_secrets(tname, cols, rows)
             out['tables'][tname] = {'row_count': len(rows), 'columns': cols, 'rows': rows}
         except Exception as e:
             # Postgres: roll back the aborted transaction so subsequent tables work
@@ -12980,6 +12954,9 @@ def api_admin_import():
                 col_list = ','.join(cols)
                 verb = 'INSERT OR REPLACE' if table_mode == 'merge' else ('INSERT OR IGNORE' if table_mode == 'append' else 'INSERT')
                 sql = f"{verb} INTO {tname} ({col_list}) VALUES ({placeholders})"
+                if tname == 'reps' and table_mode == 'merge':
+                    sql = (f"INSERT INTO reps ({col_list}) VALUES ({placeholders}) ON CONFLICT (id) DO UPDATE SET "
+                           + ','.join(f'{c}=excluded.{c}' for c in cols if c != 'id'))
                 for r in rows:
                     vals = tuple(_json_unsafe(r.get(c)) for c in cols)
                     try:
@@ -13022,7 +12999,6 @@ def api_admin_import():
 # stores repeatedly?").
 # ───────────────────────────────────────────────────────────────────────
 @app.route('/api/admin/export/everything', methods=['GET'])
-@require_app_origin
 def api_admin_export_everything():
     """Bundle every CRM + audit table into a ZIP of CSVs.
 
@@ -13098,7 +13074,7 @@ def api_admin_export_everything():
                 else:
                     cur.execute(f"SELECT * FROM {tname} ORDER BY {order_by} LIMIT 200000")
                 col_names = [d[0] for d in cur.description]
-                rows = cur.fetchall()
+                col_names, rows = door_locks.without_secrets(tname, col_names, cur.fetchall())
 
                 csv_buf = io.StringIO()
                 w = _csv.writer(csv_buf)
@@ -13523,6 +13499,9 @@ def api_admin_rep_activity_report():
         if USE_POSTGRES:
             try: cur.close()
             except Exception: pass
+
+    if not door_locks.may_open(door_locks.KEY, door_locks.MANAGER):
+        rows = [door_locks.without_position(r, say='needs the owner key') for r in rows]
 
     # Per-rep summary
     by_rep: dict = {}
@@ -17648,7 +17627,6 @@ def api_admin_system_status():
 
 @app.route('/api/admin/db-stats', methods=['GET'])
 def api_admin_db_stats():
-    """Quick DB sanity stats — row counts per table + size hints. Public (read-only)."""
     db = get_db()
     stats = {}
     for tname, _pk in _EXPORT_TABLES:
@@ -17709,6 +17687,7 @@ def _build_essential_backup():
                 rows_raw = db.execute(f"SELECT * FROM {tname}").fetchall()
                 cols = [d[0] for d in db.execute(f"SELECT * FROM {tname} LIMIT 0").description]
                 rows = [dict(zip(cols, [_json_safe(v) for v in row])) for row in rows_raw]
+            cols, rows = door_locks.without_secrets(tname, cols, rows)
             out['tables'][tname] = {'row_count': len(rows), 'columns': cols, 'rows': rows}
         except Exception as e:
             # Postgres: must rollback after error or subsequent queries fail
@@ -20190,7 +20169,7 @@ def api_sod_ingest_calendar():
 
     Each day: { date, snapshot_date_present, latest_run_at, success_count, fail_count, sources }
     """
-    days = int(request.args.get('days', 14))
+    days = max(1, min(request.args.get('days', 14, type=int) or 14, 31))
     db = get_db()
     today = _toronto_today()
     out = []
@@ -21328,7 +21307,6 @@ def api_store_brief(store_number):
         'last_visit': last or None,
         'lead_with': angle,
     })
-
 
 
 @app.route('/api/crm/nearby', methods=['GET'])
@@ -22688,7 +22666,7 @@ def api_ai_ask():
         })
 
     # ── Path 2: Claude fallback (only if API key set + funded) ──
-    if not ANTHROPIC_API_KEY:
+    if not ANTHROPIC_API_KEY or not door_locks.may_ask():
         return jsonify({
             'question': question,
             'sql': '',
@@ -22806,6 +22784,10 @@ def api_ai_ask():
         if f' {w} ' in sql_word_lower or sql_word_lower.startswith(f' {w} '):
             return jsonify({'error': f'AI returned dangerous SQL (keyword: {w})', 'sql': sql}), 422
 
+    refused = door_locks.sql_refused(sql)
+    if refused:
+        return jsonify({'error': refused, 'sql': sql}), 422
+
     # Run on a fresh autocommit READ-ONLY connection so even if validation is
     # bypassed, Postgres itself refuses DML.
     rows: list = []
@@ -22823,6 +22805,7 @@ def api_ai_ask():
             conn.close()
         else:
             conn = sqlite3.connect(DB_PATH)
+            conn.execute('PRAGMA query_only = ON')
             cur = conn.execute(sql)
             rows = cur.fetchmany(1000)
             cols = [d[0] for d in cur.description] if cur.description else []
@@ -24257,6 +24240,7 @@ def api_crm_backfill_closed_deals():
 
 
 @app.route('/api/crm/deals/<int:deal_id>', methods=['PUT', 'PATCH'])
+@require_app_origin
 def api_crm_deals_update(deal_id):
     d = request.get_json() or {}
     allowed = ('stage', 'probability', 'expected_close_date', 'expected_units',
@@ -26887,7 +26871,7 @@ def _log_event(event_type, entity_type, entity_id, actor, payload=None):
                 "payload_json, ip_address, user_agent) VALUES (%s,%s,%s,%s,%s,%s,%s)",
                 (event_type, entity_type, str(entity_id) if entity_id is not None else None,
                  actor or '', json.dumps(payload) if payload else '',
-                 request.headers.get('X-Forwarded-For', request.remote_addr or '')[:50] if request else '',
+                 door_locks.where_from()[:50] if request else '',
                  (request.headers.get('User-Agent', '') if request else '')[:200]),
             )
         else:
@@ -26896,7 +26880,7 @@ def _log_event(event_type, entity_type, entity_id, actor, payload=None):
                 "payload_json, ip_address, user_agent) VALUES (?,?,?,?,?,?,?)",
                 (event_type, entity_type, str(entity_id) if entity_id is not None else None,
                  actor or '', json.dumps(payload) if payload else '',
-                 request.headers.get('X-Forwarded-For', request.remote_addr or '')[:50] if request else '',
+                 door_locks.where_from()[:50] if request else '',
                  (request.headers.get('User-Agent', '') if request else '')[:200]),
             )
         conn.commit()
@@ -26908,7 +26892,6 @@ def _log_event(event_type, entity_type, entity_id, actor, payload=None):
 
 
 @app.route('/api/crm/event-log', methods=['GET'])
-@require_admin_token
 def api_crm_event_log():
     """Append-only audit trail of every mutation."""
     days = int(request.args.get('days', 30))
@@ -27698,6 +27681,7 @@ def _rpr_email_photo(store_number, city, shelf_position, display_secured, rep, s
 
 
 @app.route('/api/rpr/tastings', methods=['POST'])
+@require_app_origin
 def api_rpr_log_tasting():
     data = request.get_json(silent=True, force=True) or {}
     try:
@@ -27859,6 +27843,7 @@ def api_rpr_geocode():
 
 # ---- RPR schedule + calendar ----
 @app.route('/api/rpr/schedule', methods=['POST'])
+@require_app_origin
 def api_rpr_schedule_create():
     data = request.get_json(silent=True, force=True) or {}
     try:
@@ -27883,6 +27868,7 @@ def api_rpr_schedule_create():
 
 
 @app.route('/api/rpr/schedule/<int:sched_id>', methods=['DELETE'])
+@require_app_origin
 def api_rpr_schedule_delete(sched_id):
     db_execute("DELETE FROM tasting_blitz_schedule WHERE id=?", [sched_id])
     db_commit()
@@ -28392,7 +28378,7 @@ def _ledger_audit(cur, event, sku, store_number, source, source_detail,
         ph = _ledger_ph()
         ip = ua = ''
         if _has_request_context():
-            ip = (request.headers.get('X-Forwarded-For', request.remote_addr or '') or '')[:50]
+            ip = door_locks.where_from()[:50]
             ua = (request.headers.get('User-Agent', '') or '')[:200]
         payload = json.dumps({
             'sku': sku, 'store_number': store_number, 'event': event,
