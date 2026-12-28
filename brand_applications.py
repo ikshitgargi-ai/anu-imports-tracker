@@ -1,37 +1,3 @@
-"""Brand applications: the brand program form on anuspirits.com posts here.
-
-Someone with an idea, a liquid, a finished brand, a brand already selling or
-spare production capacity tells us where they are starting from, what they
-want help with and how to reach them. The entry is committed to
-`brand_applications` first. Only then, in a background thread with its own
-connection, is it emailed to sales@anuspirits.com. The applicant never waits
-on email, and a failed email never loses an entry: `email_status` records
-what happened (pending, retrying, sent, failed: <reason>, not_configured,
-held), and a scheduler job sends again what did not go out, at growing gaps
-for 30 days (retry_unsent_emails).
-
-This is the sister of the venue form (intake.py) and borrows its checks by
-import: the website origins it accepts, the size cap, the honeypot and the
-minimum fill time, the limits per visitor and per connection, the daily hold,
-the cleaning of text, the do-not-contact list and the sending itself (Brevo,
-then Resend). The same settings (INTAKE_LIMIT_HOUR and the rest) apply to both
-forms, and each form keeps its own count, so a busy day on one never closes
-the other.
-
-Past the daily ceiling (INTAKE_DAILY_CAP, 200) an entry is still stored, as
-status 'held' with no email. Only the hard stop (INTAKE_HARD_CAP, 2000 in 24
-hours) refuses. The very same entry sent again within 15 minutes answers with
-the first reference and stores nothing new.
-
-Public:  POST /api/public/brand-application
-Readers: GET  /api/brand-applications    ?limit=N (max 500), ?format=csv
-         The admin token or the owner passcode only: these are people's
-         contact details and unpublished plans.
-
-app.py calls register(app, ...) once, after intake.register(), which sets the
-cross-origin headers for every /api/public/ address. No IP address is stored,
-and nothing here deletes or overwrites an entry.
-"""
 import csv
 import io
 import json
@@ -116,18 +82,18 @@ NO_COMPANY_YET = ('idea', 'liquid')
 # change to the wording, here or in the lines below it, needs a new
 # CONSENT_VERSION. Consent to be contacted about the application and consent
 # to updates are separate on purpose.
-CONSENT_VERSION = 'brand-2026-12-27'
+CONSENT_VERSION = 'brand-2026-12-27b'
 CONSENT_AGE_TEXT = 'I confirm I am 19 or older.'
 CONSENT_CONTACT_TEXT = ('I agree that Anu Spirits Limited may contact me by email, phone, text '
                         'or WhatsApp about this application. I can withdraw this consent at any '
-                        'time by writing to sales@anuspirits.com.')
+                        'time by writing to ikshit@anuspirits.com.')
 CONSENT_UPDATES_TEXT = ('Please also send me occasional updates by email about Anu Spirits Limited, '
                         'its brands and its services. I can unsubscribe at any time by writing to '
-                        'sales@anuspirits.com.')
+                        'ikshit@anuspirits.com.')
 # Also on the page, so also kept with the entry: who is asking, beside the
 # boxes; two notices beside the story; and which privacy notice was linked.
 SENDER_LINE = ('Anu Spirits Limited, 918-3100 Keele St, North York ON M3M 0E1, '
-               '+1 (647) 819-0257, sales@anuspirits.com')
+               '+1 (647) 819-0257, ikshit@anuspirits.com')
 # Updates by email are off for now. Asking for that consent means showing a
 # mailing address beside the box, and which address goes on a public page is
 # the Director's call. While this is False the page has two boxes and the
@@ -135,14 +101,14 @@ SENDER_LINE = ('Anu Spirits Limited, 918-3100 Keele St, North York ON M3M 0E1, '
 # True, put the third box and SENDER_LINE on the page, use a new
 # CONSENT_VERSION.
 ASK_FOR_UPDATES = False
-CONTACT_LINE = 'Anu Spirits Limited, +1 (647) 819-0257, sales@anuspirits.com'
+CONTACT_LINE = 'Anu Spirits Limited, +1 (647) 819-0257, ikshit@anuspirits.com'
 NOTICE_SECRETS = ('Please do not send recipes, formulas, costings or anything confidential here. '
                   'Tell us what you want to build in a few plain sentences. If we both want to go '
                   'further, we can sign a confidentiality agreement first.')
 NOTICE_IDEAS = ('We also develop our own brands and work with other producers, so we may already be '
                 'working on something similar. Sending this form does not create a contract, a '
                 'partnership or a duty of confidence, and it gives us no rights to your idea.')
-PRIVACY_VERSION = 'brand-2026-12-27'
+PRIVACY_VERSION = 'brand-2026-12-27b'
 
 # Text limits, for the page's maxlength values too. Anything longer is
 # refused with a 400 naming the field, never cut without a word.

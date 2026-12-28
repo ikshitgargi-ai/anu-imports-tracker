@@ -1,36 +1,3 @@
-"""Venue intake: the partner form at anuspirits.com/partner posts here.
-
-A restaurant, bar, hotel or caterer tells us who they are, who to talk to,
-which of our products they want to hear about and what they want from a
-beverage partner. The entry is committed to `customer_intake` first. Only
-then, in a background thread with its own connection, is it matched against
-the AGCO licence list and the tracker's HORECA accounts and emailed to
-sales@anuspirits.com. The visitor never waits on email, and a failed email
-never loses an entry: `email_status` records what happened
-(pending, retrying, sent, failed: <reason>, not_configured, held), and a
-scheduler job sends again what did not go out (retry_unsent_emails).
-
-Past the daily ceiling (INTAKE_DAILY_CAP, 200) an entry is still stored, as
-status 'held' with no email, so a flood can never cost a real venue its entry.
-Only the hard stop (INTAKE_HARD_CAP, 2000 in 24 hours) refuses, to protect
-storage. A retried send of the very same entry within 15 minutes answers with
-the first reference and stores nothing new.
-
-Public:  POST /api/public/intake   CORS: anuspirits.com, www.anuspirits.com,
-                                    http://localhost:<port>, http://127.0.0.1:<port>
-Readers: GET  /api/intake           ?limit=N (max 500), ?format=csv
-         The admin token or the owner passcode only: venue contact details
-         are not shown to a rep session.
-
-No IP address is stored or logged. The limits live in memory only, in books
-of at most 10,000 keys, and each form counts twice: the visitor's own address
-and, far wider, the address that connects to us (see client_keys).
-Nothing here deletes or overwrites an entry; managers read, sales follows up.
-
-app.py calls register(app, ...) once and passes every dependency in, so this
-module never imports app (app.py runs as __main__ locally and as `app` under
-gunicorn).
-"""
 import csv
 import html
 import io
@@ -108,11 +75,11 @@ GOALS_PARTNER = {
 # these same words beside the two unticked boxes, and
 # tests/test_intake.py fails if the page and these constants drift apart.
 # Any change to the wording needs a new CONSENT_VERSION.
-CONSENT_VERSION = 'partner-2026-12-20'
+CONSENT_VERSION = 'partner-2026-12-27'
 CONSENT_AGE_TEXT = 'I confirm I am 19 or older.'
 CONSENT_CONTACT_TEXT = ('I agree that Anu Spirits Limited may contact me by email, phone, text '
                         'or WhatsApp about this enquiry and about its products and services. '
-                        'I can withdraw this consent at any time by writing to sales@anuspirits.com.')
+                        'I can withdraw this consent at any time by writing to ikshit@anuspirits.com.')
 CONSENT_TEXT = f'[{CONSENT_VERSION}] {CONSENT_AGE_TEXT} {CONSENT_CONTACT_TEXT}'
 
 # Text limits, the same numbers as the page's maxlength values. Anything
@@ -140,7 +107,7 @@ def origin_allowed(origin):
 # -- Limits -----------------------------------------------------------------
 MAX_BODY = 32 * 1024
 BOT_MIN_ELAPSED_MS = 3000
-SALES_EMAIL = 'sales@anuspirits.com'
+SALES_EMAIL = 'ikshit@anuspirits.com'
 ACTIVE_LICENCE = ('Active', 'Deemed to Continue')
 DUPLICATE_MINUTES = 15
 EMAIL_MAX_TRIES = 6          # the first send plus up to five scheduled retries
