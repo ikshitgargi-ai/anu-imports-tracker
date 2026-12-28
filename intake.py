@@ -75,10 +75,10 @@ GOALS_PARTNER = {
 # these same words beside the two unticked boxes, and
 # tests/test_intake.py fails if the page and these constants drift apart.
 # Any change to the wording needs a new CONSENT_VERSION.
-CONSENT_VERSION = 'partner-2026-12-27'
+CONSENT_VERSION = 'partner-2026-12-28'
 CONSENT_AGE_TEXT = 'I confirm I am 19 or older.'
 CONSENT_CONTACT_TEXT = ('I agree that Anu Spirits Limited may contact me by email, phone, text '
-                        'or WhatsApp about this enquiry and about its products and services. '
+                        'or WhatsApp about this enquiry. '
                         'I can withdraw this consent at any time by writing to ikshit@anuspirits.com.')
 CONSENT_TEXT = f'[{CONSENT_VERSION}] {CONSENT_AGE_TEXT} {CONSENT_CONTACT_TEXT}'
 

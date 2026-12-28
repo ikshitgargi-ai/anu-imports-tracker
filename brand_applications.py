@@ -108,7 +108,7 @@ NOTICE_SECRETS = ('Please do not send recipes, formulas, costings or anything co
 NOTICE_IDEAS = ('We also develop our own brands and work with other producers, so we may already be '
                 'working on something similar. Sending this form does not create a contract, a '
                 'partnership or a duty of confidence, and it gives us no rights to your idea.')
-PRIVACY_VERSION = 'brand-2026-12-27b'
+PRIVACY_VERSION = 'brand-2026-12-28'
 
 # Text limits, for the page's maxlength values too. Anything longer is
 # refused with a 400 naming the field, never cut without a word.
